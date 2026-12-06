@@ -11,7 +11,7 @@ import {
   isLoanPayment,
   isOverdraftCharge,
 } from '../domain/classify.js';
-import { today } from '../domain/dates.js';
+import { addDays, today } from '../domain/dates.js';
 import type { Cents, IsoDate } from '../domain/finance.js';
 import { detectLoans, type LoanMovement } from '../domain/loans.js';
 import { monthOf, monthRange, monthsBetween, shiftMonth, type IsoMonth } from '../domain/months.js';
@@ -52,6 +52,8 @@ const RECURRENCE_MIN_MONTHS = 3;
 /** Sem atualização há mais que isso, a conexão ganha um aviso. */
 const STALE_CONNECTION_DAYS = 3;
 const STALE_SYNC_HOURS = 48;
+/** Pendente mais velha que isso provavelmente já virou efetivada (ou foi cancelada) no banco. */
+const STALE_PENDING_DAYS = 15;
 
 type LoadedTransaction = AnalyzedTransaction & TransactionInfo;
 
@@ -206,6 +208,7 @@ export class ExportDataService {
               timezone,
             }),
             ...debtWarnings({ accounts: cash, transactions: txs, loans }),
+            ...stalePendingWarnings(txs, todayDate),
           ],
         };
       },
@@ -661,6 +664,30 @@ export function debtWarnings(input: {
     );
   }
   return warnings;
+}
+
+/**
+ * Pendentes antigas por conta: costumam ser compras que o banco já efetivou com
+ * outro id (e que contariam duas vezes) ou que foram canceladas.
+ */
+export function stalePendingWarnings(
+  txs: Pick<LoadedTransaction, 'status' | 'date' | 'institutionName' | 'accountName'>[],
+  todayDate: IsoDate,
+): string[] {
+  const limit = addDays(todayDate, -STALE_PENDING_DAYS);
+  const byAccount = new Map<string, { count: number; oldest: IsoDate }>();
+  for (const tx of txs) {
+    if (tx.status !== 'PENDING' || tx.date >= limit) continue;
+    const key = `${tx.institutionName} — ${tx.accountName}`;
+    const entry = byAccount.get(key) ?? { count: 0, oldest: tx.date };
+    entry.count += 1;
+    if (tx.date < entry.oldest) entry.oldest = tx.date;
+    byAccount.set(key, entry);
+  }
+  return [...byAccount].map(
+    ([account, { count, oldest }]) =>
+      `${account}: ${count} ${count === 1 ? 'lançamento pendente' : 'lançamentos pendentes'} há mais de ${STALE_PENDING_DAYS} dias (o mais antigo de ${formatDate(oldest)}). Se já foram efetivados, use "Ressincronizar tudo" na tela Contas para limpar.`,
+  );
 }
 
 /** Avisos para quem lê o arquivo saber se os números podem estar velhos. */
